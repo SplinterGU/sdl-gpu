@@ -892,7 +892,7 @@ void GPU_GetVirtualCoords(GPU_Target* target, float* x, float* y, float displayX
     }
     
     // Invert coordinates to math coords
-    if(_gpu_current_renderer->coordinate_mode)
+    if(_gpu_current_renderer->coordinate_mode && y != NULL)
         *y = target->h - *y;
 }
 
@@ -1187,11 +1187,28 @@ SDL_Surface* GPU_LoadSurface_RW(SDL_RWops* rwops, GPU_bool free_rwops)
 
     // Get count of bytes
     SDL_RWseek(rwops, 0, SEEK_SET);
-    data_bytes = (int)SDL_RWseek(rwops, 0, SEEK_END);
+    {
+        Sint64 size = SDL_RWseek(rwops, 0, SEEK_END);
+        if(size <= 0)
+        {
+            GPU_PushErrorCode(__func__, GPU_ERROR_DATA_ERROR, "Failed to get rwops size");
+            if(free_rwops)
+                SDL_RWclose(rwops);
+            return NULL;
+        }
+        data_bytes = (int)size;
+    }
     SDL_RWseek(rwops, 0, SEEK_SET);
-    
+
     // Read in the rwops data
     c_data = (unsigned char*)SDL_malloc(data_bytes);
+    if(c_data == NULL)
+    {
+        GPU_PushErrorCode(__func__, GPU_ERROR_DATA_ERROR, "Failed to allocate buffer for rwops data");
+        if(free_rwops)
+            SDL_RWclose(rwops);
+        return NULL;
+    }
     SDL_RWread(rwops, c_data, 1, data_bytes);
     
     // Load image
@@ -1322,7 +1339,7 @@ GPU_bool GPU_SaveSurface_RW(SDL_Surface* surface, SDL_RWops* rwops, GPU_bool fre
         break;
     }
 
-    if(result && free_rwops)
+    if(free_rwops)
         SDL_RWclose(rwops);
     return result;
 }
