@@ -346,6 +346,53 @@ static GPU_Image* SDLCALL vk_CreateImage(GPU_Renderer* renderer, Uint16 w, Uint1
     return image;
 }
 
+// Wraps a GPU_VulkanImage: SDL_gpu samples and copies it but does not own it
+static GPU_Image* SDLCALL vk_CreateImageUsingTexture(GPU_Renderer* renderer, GPU_TextureHandle handle, GPU_bool take_ownership)
+{
+    const GPU_VulkanImage* external = (const GPU_VulkanImage*)handle;
+    GPU_Image* image;
+    VkTex* tex;
+
+    if(external == NULL || external->image == 0 || external->view == 0 || external->w == 0 || external->h == 0)
+    {
+        GPU_PushErrorCode("GPU_CreateImageUsingTexture", GPU_ERROR_NULL_ARGUMENT, "The Vulkan renderer needs a GPU_VulkanImage with an image, a view and a size.");
+        return NULL;
+    }
+    if(take_ownership)
+    {
+        GPU_PushErrorCode("GPU_CreateImageUsingTexture", GPU_ERROR_USER_ERROR, "The Vulkan renderer does not take ownership of images made elsewhere.");
+        return NULL;
+    }
+    flush_batch();
+    image = vk_CreateImage(renderer, 1, 1, GPU_FORMAT_RGBA);  // Everything but the Vulkan objects
+    if(image == NULL)
+        return NULL;
+    tex = (VkTex*)image->data;
+    retire_tex_resources(tex);
+    tex->res.image = (VkImage)external->image;
+    tex->res.view = (VkImageView)external->view;
+    tex->res.w = external->w;
+    tex->res.h = external->h;
+    tex->res.levels = 1;
+    tex->external = GPU_TRUE;
+    image->w = image->base_w = image->texture_w = external->w;
+    image->h = image->base_h = image->texture_h = external->h;
+    return image;
+}
+
+static GPU_TextureHandle SDLCALL vk_GetTextureHandle(GPU_Renderer* renderer, GPU_Image* image)
+{
+    (void)renderer;
+    if(image == NULL)
+        return 0;
+#if UINTPTR_MAX >= 0xFFFFFFFFFFFFFFFFu
+    return (GPU_TextureHandle)((VkTex*)image->data)->res.image;
+#else
+    GPU_PushErrorCode("GPU_GetTextureHandle", GPU_ERROR_UNSUPPORTED_FUNCTION, "A VkImage does not fit in a GPU_TextureHandle on 32-bit systems.");
+    return 0;
+#endif
+}
+
 static GPU_Image* SDLCALL vk_CreateAliasImage(GPU_Renderer* renderer, GPU_Image* image)
 {
     GPU_Image* result;
@@ -563,6 +610,11 @@ static GPU_Target* SDLCALL vk_GetTarget(GPU_Renderer* renderer, GPU_Image* image
         return NULL;
     if(image->target != NULL)
         return image->target;
+    if(((VkTex*)image->data)->external)
+    {
+        GPU_PushErrorCode("GPU_GetTarget", GPU_ERROR_UNSUPPORTED_FUNCTION, "An image made with GPU_CreateImageUsingTexture() cannot be drawn to.");
+        return NULL;
+    }
     target = (GPU_Target*)SDL_calloc(1, sizeof(GPU_Target));
     target->renderer = renderer;
     target->context_target = renderer->current_context_target;

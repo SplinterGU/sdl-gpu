@@ -87,6 +87,13 @@ static void retire_tex_resources(VkTex* tex)
 {
     VkGarbage item;
     retire_set(tex);
+    if(tex->external)
+    {
+        // Not ours: forget it.  The callers that replace it give it resources of its own
+        memset(&tex->res, 0, sizeof(tex->res));
+        tex->external = GPU_FALSE;
+        return;
+    }
     if(tex->res.image == VK_NULL_HANDLE)
         return;
     memset(&item, 0, sizeof(item));

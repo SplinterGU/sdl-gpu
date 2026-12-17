@@ -18,6 +18,8 @@
 // Dummy implementations
 GPU_Renderer* GPU_CreateRenderer_Vulkan(GPU_RendererID request) { (void)request; return NULL; }
 void GPU_FreeRenderer_Vulkan(GPU_Renderer* renderer) { (void)renderer; }
+void SDLCALL GPU_SetVulkanDeviceRequest(Uint32 api_version, GPU_VulkanDeviceCallback callback, void* userdata) { (void)api_version; (void)callback; (void)userdata; }
+GPU_bool SDLCALL GPU_GetVulkanContext(GPU_VulkanContext* context) { if(context != NULL) SDL_memset(context, 0, sizeof(*context)); return GPU_FALSE; }
 
 #else
 
@@ -95,7 +97,8 @@ typedef struct VkTex
     VkDescriptorPool set_pool;
     int sampler_key;
     int refcount;
-    GPU_bool opaque;  // RGB image: alpha is always 1
+    GPU_bool opaque;    // RGB image: alpha is always 1
+    GPU_bool external;  // res.image and res.view belong to someone else (GPU_CreateImageUsingTexture)
     struct VkTex* prev;
     struct VkTex* next;
 } VkTex;
@@ -199,6 +202,8 @@ static struct
     VkDevice device;
     VkQueue queue;
     Uint32 queue_family;
+    Uint32 api_version;  // Of the instance and the device
+    GPU_bool request_accepted;  // The device has what the request callback added
     VkRenderPass pass;
     VkFrame frames[FRAMES_IN_FLIGHT];
     int frame;
@@ -247,6 +252,11 @@ static struct
     SDL_bool loaded_library;
 } vk;
 
+// What GPU_SetVulkanDeviceRequest() asked for: nothing by default
+static Uint32 request_version;
+static GPU_VulkanDeviceCallback request_callback;
+static void* request_userdata;
+
 static GPU_bool vk_check(VkResult result, const char* what)
 {
     if(result >= 0)
@@ -283,7 +293,16 @@ static GPU_bool create_instance(SDL_Window* window)
         return GPU_FALSE;
     }
 
-    app.apiVersion = VK_API_VERSION_1_0;
+    vk.api_version = VK_API_VERSION_1_0;
+    if(request_version > VK_API_VERSION_1_0)
+    {
+        PFN_vkEnumerateInstanceVersion enumerate_version = (PFN_vkEnumerateInstanceVersion)vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion");
+        Uint32 loader = VK_API_VERSION_1_0;
+        if(enumerate_version == NULL || enumerate_version(&loader) != VK_SUCCESS)
+            loader = VK_API_VERSION_1_0;
+        vk.api_version = SDL_min(request_version, loader);
+    }
+    app.apiVersion = vk.api_version;
     info.pApplicationInfo = &app;
     info.enabledExtensionCount = count;
     info.ppEnabledExtensionNames = extensions;
@@ -356,6 +375,7 @@ static GPU_bool create_device(VkSurfaceKHR surface)
         VkPhysicalDeviceProperties props;
         vkGetPhysicalDeviceProperties(vk.physical, &props);
         vk.uniform_alignment = SDL_max(props.limits.minUniformBufferOffsetAlignment, (VkDeviceSize)1);
+        vk.api_version = SDL_min(vk.api_version, props.apiVersion);
     }
 
     queue.queueFamilyIndex = vk.queue_family;
@@ -365,7 +385,28 @@ static GPU_bool create_device(VkSurfaceKHR surface)
     info.pQueueCreateInfos = &queue;
     info.enabledExtensionCount = 1;
     info.ppEnabledExtensionNames = &extension;
-    if(!vk_check(vkCreateDevice(vk.physical, &info, NULL, &vk.device), "vkCreateDevice"))
+    vk.device = VK_NULL_HANDLE;
+    vk.request_accepted = GPU_FALSE;
+    if(request_callback != NULL)
+    {
+        // What a module asks for; if the device refuses it, the usual one below
+        VkDeviceCreateInfo asked = info;
+        GPU_VulkanContext context;
+        SDL_memset(&context, 0, sizeof(context));
+        context.instance = vk.instance;
+        context.physical_device = vk.physical;
+        context.queue_family = vk.queue_family;
+        context.api_version = vk.api_version;
+        context.get_instance_proc_addr = (void (*(SDLCALL *)(void*, const char*))(void))vkGetInstanceProcAddr;
+        request_callback(&context, &asked, request_userdata);
+        vk.request_accepted = (vkCreateDevice(vk.physical, &asked, NULL, &vk.device) == VK_SUCCESS);
+        if(!vk.request_accepted)
+        {
+            GPU_LogWarning("Vulkan: the device does not accept the requested extensions or features, it is created without them.\n");
+            vk.device = VK_NULL_HANDLE;
+        }
+    }
+    if(vk.device == VK_NULL_HANDLE && !vk_check(vkCreateDevice(vk.physical, &info, NULL, &vk.device), "vkCreateDevice"))
         return GPU_FALSE;
 
     #define VK_LOAD(f) f = (PFN_##f)vkGetDeviceProcAddr(vk.device, #f); if(f == NULL) return GPU_FALSE;
@@ -451,7 +492,8 @@ static void destroy_device(void)
         {
             VkTex* tex = vk.textures;
             vk.textures = tex->next;
-            destroy_resources(&tex->res);
+            if(!tex->external)
+                destroy_resources(&tex->res);
             SDL_free(tex);
         }
         for(i = 0; i < FRAMES_IN_FLIGHT; i++)
@@ -1123,6 +1165,32 @@ static void SDLCALL vk_Flip(GPU_Renderer* renderer, GPU_Target* target)
 
 #include "renderer_Vulkan_api.inl"
 
+void SDLCALL GPU_SetVulkanDeviceRequest(Uint32 api_version, GPU_VulkanDeviceCallback callback, void* userdata)
+{
+    request_version = api_version;
+    request_callback = callback;
+    request_userdata = userdata;
+}
+
+GPU_bool SDLCALL GPU_GetVulkanContext(GPU_VulkanContext* context)
+{
+    GPU_Renderer* renderer = GPU_GetCurrentRenderer();
+    if(context == NULL)
+        return GPU_FALSE;
+    SDL_memset(context, 0, sizeof(*context));
+    if(renderer == NULL || renderer->id.renderer != GPU_RENDERER_VULKAN || vk.device == VK_NULL_HANDLE)
+        return GPU_FALSE;
+    context->instance = vk.instance;
+    context->physical_device = vk.physical;
+    context->device = vk.device;
+    context->queue = vk.queue;
+    context->queue_family = vk.queue_family;
+    context->api_version = vk.api_version;
+    context->get_instance_proc_addr = (void (*(SDLCALL *)(void*, const char*))(void))vkGetInstanceProcAddr;
+    context->request_accepted = vk.request_accepted;
+    return GPU_TRUE;
+}
+
 #include "renderer_Vulkan_stubs.inl"
 
 GPU_Renderer* GPU_CreateRenderer_Vulkan(GPU_RendererID request)
@@ -1147,7 +1215,7 @@ GPU_Renderer* GPU_CreateRenderer_Vulkan(GPU_RendererID request)
     SET(FlushBlitBuffer); SET(FreeTarget); SET(Quit); SET(SetWindowResolution); SET(SetFullscreen);
     SET(SetVirtualResolution); SET(UnsetVirtualResolution); SET(SetCamera); SET(SetClip); SET(UnsetClip);
     SET(ClearRGBA); SET(Flip); SET(CopySurfaceFromTarget);
-    SET(CreateImage); SET(CreateAliasImage); SET(CopyImage); SET(UpdateImage); SET(UpdateImageBytes); SET(ReplaceImage);
+    SET(CreateImage); SET(CreateImageUsingTexture); SET(GetTextureHandle); SET(CreateAliasImage); SET(CopyImage); SET(UpdateImage); SET(UpdateImageBytes); SET(ReplaceImage);
     SET(CopyImageFromSurface); SET(CopyImageFromTarget); SET(CopySurfaceFromImage); SET(SaveImage); SET(FreeImage);
     SET(CompileShader); SET(CompileShader_RW); SET(FreeShader); SET(CreateShaderProgram); SET(FreeShaderProgram);
     SET(AttachShader); SET(DetachShader); SET(LinkShaderProgram); SET(GetShaderMessage); SET(GetAttributeLocation);

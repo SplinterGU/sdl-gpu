@@ -1008,6 +1008,57 @@ DECLSPEC GPU_Renderer* SDLCALL GPU_GetCurrentRenderer(void);
  * \return GPU_FALSE if the value is not accepted */
 DECLSPEC GPU_bool SDLCALL GPU_SetSwapInterval(int interval);
 
+/*! Defined when the Vulkan renderer can share its device (GPU_SetVulkanDeviceRequest(), GPU_GetVulkanContext()) */
+#define SDL_GPU_HAS_VULKAN_CONTEXT 1
+
+/*! The Vulkan objects of the Vulkan renderer, for code that draws with Vulkan on its own.
+ * The handles are those of vulkan.h, which this header does not include. */
+typedef struct GPU_VulkanContext
+{
+    void* instance;               /*!< VkInstance */
+    void* physical_device;        /*!< VkPhysicalDevice */
+    void* device;                 /*!< VkDevice, or NULL while it is being created */
+    void* queue;                  /*!< VkQueue: the renderer submits its frame in GPU_Flip() */
+    Uint32 queue_family;
+    Uint32 api_version;           /*!< The one the instance and the device were created with */
+    void (*(SDLCALL *get_instance_proc_addr)(void* instance, const char* name))(void); /*!< vkGetInstanceProcAddr: cast it to PFN_vkGetInstanceProcAddr */
+    GPU_bool request_accepted;    /*!< GPU_TRUE if the device has what the GPU_SetVulkanDeviceRequest() callback added;
+                                       GPU_FALSE without a request, or if the device was created again without it */
+} GPU_VulkanContext;
+
+/*! Called by the Vulkan renderer just before vkCreateDevice().
+ * \param context Everything but the device and the queue
+ * \param device_create_info The VkDeviceCreateInfo that will be used: the callback may add extensions
+ *        (keeping the ones already there, which point to its own storage) and features (pNext or pEnabledFeatures).
+ *        Whatever it points to must stay valid until GPU_InitRenderer() returns. */
+typedef void (SDLCALL *GPU_VulkanDeviceCallback)(const GPU_VulkanContext* context, void* device_create_info, void* userdata);
+
+/*! Asks the Vulkan renderer for a newer Vulkan version and more device extensions or features.
+ * Optional: without it the renderer creates Vulkan 1.0 with only the swapchain, as always.
+ * Call it before GPU_InitRenderer().  The version is lowered to what the loader and the device support.
+ * If the device cannot be created with the callback's changes, it is created again without them
+ * (GPU_VulkanContext::request_accepted tells which).
+ * \param api_version A VK_API_VERSION_* value, 0 to keep 1.0
+ * \param callback NULL to add nothing */
+DECLSPEC void SDLCALL GPU_SetVulkanDeviceRequest(Uint32 api_version, GPU_VulkanDeviceCallback callback, void* userdata);
+
+/*! Fills 'context' with the Vulkan objects of the current renderer.
+ * Code that submits its own work to the queue must do it from the thread that calls GPU_Flip();
+ * its submissions run before the frame that the next GPU_Flip() submits.
+ * \return GPU_FALSE if the current renderer is not the Vulkan one */
+DECLSPEC GPU_bool SDLCALL GPU_GetVulkanContext(GPU_VulkanContext* context);
+
+/*! A Vulkan image made elsewhere, for GPU_CreateImageUsingTexture() with the Vulkan renderer: pass its address
+ * as the handle.  The image must be VK_FORMAT_R8G8B8A8_UNORM with one level and one layer, made with the usages
+ * SAMPLED, TRANSFER_SRC and TRANSFER_DST, and it must be in VK_IMAGE_LAYOUT_GENERAL whenever SDL_gpu uses it.
+ * SDL_gpu does not own it: free the GPU_Image first and destroy the image when the GPU no longer uses it. */
+typedef struct GPU_VulkanImage
+{
+    Uint64 image;  /*!< VkImage */
+    Uint64 view;   /*!< VkImageView of the whole image */
+    Uint16 w, h;
+} GPU_VulkanImage;
+
 /*! \return The largest width and height of an image, or 0 if the renderer does not tell
  * (the OpenGL renderers: query GL_MAX_TEXTURE_SIZE) */
 DECLSPEC int SDLCALL GPU_GetMaxTextureSize(void);
@@ -1279,7 +1330,8 @@ DECLSPEC GPU_bool SDLCALL GPU_SaveSurface_RW(SDL_Surface* surface, SDL_RWops* rw
 	 */
 DECLSPEC GPU_Image* SDLCALL GPU_CreateImage(Uint16 w, Uint16 h, GPU_FormatEnum format);
 
-/*! Create a new image that uses the given native texture handle as the image texture. */
+/*! Create a new image that uses the given native texture handle as the image texture.
+ * With the Vulkan renderer the handle is the address of a GPU_VulkanImage, and take_ownership must be GPU_FALSE. */
 DECLSPEC GPU_Image* SDLCALL GPU_CreateImageUsingTexture(GPU_TextureHandle handle, GPU_bool take_ownership);
 
 /*! Load image from an image file that is supported by this renderer.  Don't forget to GPU_FreeImage() it. */
@@ -1372,7 +1424,8 @@ DECLSPEC void SDLCALL GPU_SetSnapMode(GPU_Image* image, GPU_SnapEnum mode);
 /*! Sets the image wrapping mode, if supported by the renderer. */
 DECLSPEC void SDLCALL GPU_SetWrapMode(GPU_Image* image, GPU_WrapEnum wrap_mode_x, GPU_WrapEnum wrap_mode_y);
 
-/*! Returns the backend-specific texture handle associated with the given image.  Note that SDL_gpu will be unaware of changes made to the texture.  */
+/*! Returns the backend-specific texture handle associated with the given image.  Note that SDL_gpu will be unaware of changes made to the texture.
+ * With the Vulkan renderer it is the VkImage (0 on 32-bit systems), which stays in VK_IMAGE_LAYOUT_GENERAL. */
 DECLSPEC GPU_TextureHandle SDLCALL GPU_GetTextureHandle(GPU_Image* image);
 
 // End of ImageControls
