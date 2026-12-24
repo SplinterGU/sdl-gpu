@@ -24,6 +24,10 @@ void GPU_FreeRenderer_OpenGL_3(GPU_Renderer* renderer) {}
 #define SDL_GPU_GL_MAJOR_VERSION 3
 #define SDL_GPU_ENABLE_CORE_SHADERS
 
+#ifdef __lv2ppu__
+#include "ps3_egl.h"
+#endif
+
 #include "renderer_GL_common.inl"
 #include "renderer_shapes_GL_common.inl"
 

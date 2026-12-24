@@ -53,6 +53,7 @@ See a particular renderer's *.c file for specifics. */
      \
     blit_buffer = cdata->blit_buffer; \
     index_buffer = cdata->index_buffer; \
+    markShapesPending(renderer); \
      \
     vert_index = GPU_BLIT_BUFFER_VERTEX_OFFSET + cdata->blit_buffer_num_vertices*GPU_BLIT_BUFFER_FLOATS_PER_VERTEX; \
     color_index = GPU_BLIT_BUFFER_COLOR_OFFSET + cdata->blit_buffer_num_vertices*GPU_BLIT_BUFFER_FLOATS_PER_VERTEX; \

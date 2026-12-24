@@ -97,6 +97,7 @@ static void flush_shapes(void)
     }
     cdata->blit_buffer_num_vertices = 0;
     cdata->index_buffer_num_vertices = 0;
+    vk.drawn++;
 }
 
 static GPU_bool growBlitBuffer(GPU_CONTEXT_DATA* cdata, unsigned int minimum_vertices_needed)
@@ -175,6 +176,14 @@ static void prepareToRenderShapes(GPU_Renderer* renderer, unsigned int shape)
     cdata->pipeline = pipeline;
     cdata->viewport = target->viewport;
     vk.shapes = cdata;
+}
+
+// After the buffers have room, so that a flush to make it does not leave the new vertices unmarked
+static void markShapesPending(GPU_Renderer* renderer)
+{
+    (void)renderer;
+    mark_pending(target_tex(vk.shape_target));
+    mark_units_pending();
 }
 
 #include "renderer_shapes_GL_common.inl"

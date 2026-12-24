@@ -321,7 +321,6 @@ static GPU_Image* SDLCALL vk_CreateImage(GPU_Renderer* renderer, Uint16 w, Uint1
         GPU_PushErrorCode("GPU_CreateImage", GPU_ERROR_DATA_ERROR, "The Vulkan renderer supports only RGB and RGBA images (%dx%d, format %d).", w, h, (int)format);
         return NULL;
     }
-    flush_batch();
     tex = create_tex(w, h, format == GPU_FORMAT_RGB);
     if(tex == NULL)
         return NULL;
@@ -363,7 +362,6 @@ static GPU_Image* SDLCALL vk_CreateImageUsingTexture(GPU_Renderer* renderer, GPU
         GPU_PushErrorCode("GPU_CreateImageUsingTexture", GPU_ERROR_USER_ERROR, "The Vulkan renderer does not take ownership of images made elsewhere.");
         return NULL;
     }
-    flush_batch();
     image = vk_CreateImage(renderer, 1, 1, GPU_FORMAT_RGBA);  // Everything but the Vulkan objects
     if(image == NULL)
         return NULL;
@@ -417,7 +415,7 @@ static void SDLCALL vk_FreeImage(GPU_Renderer* renderer, GPU_Image* image)
         image->refcount--;
         return;
     }
-    flush_batch();
+    flush_batch_using((VkTex*)image->data);
     forget_unit_image(image);
     if(image->target != NULL)
     {
@@ -461,7 +459,7 @@ static void SDLCALL vk_UpdateImage(GPU_Renderer* renderer, GPU_Image* image, con
         return;
     to = clamp_rect(image_rect, image->base_w, image->base_h);
     from = clamp_rect(surface_rect, rgba->w, rgba->h);
-    flush_batch();
+    flush_batch_using((VkTex*)image->data);
     upload_pixels((VkTex*)image->data, to.x, to.y, SDL_min(to.w, from.w), SDL_min(to.h, from.h),
                   (const Uint8*)rgba->pixels + (size_t)from.y * rgba->pitch + from.x * 4, rgba->pitch, 4);
     if(rgba != surface)
@@ -475,7 +473,7 @@ static void SDLCALL vk_UpdateImageBytes(GPU_Renderer* renderer, GPU_Image* image
     if(image == NULL || bytes == NULL)
         return;
     to = clamp_rect(image_rect, image->base_w, image->base_h);
-    flush_batch();
+    flush_batch_using((VkTex*)image->data);
     upload_pixels((VkTex*)image->data, to.x, to.y, to.w, to.h, bytes, bytes_per_row, image->bytes_per_pixel);
 }
 
@@ -510,7 +508,7 @@ static void SDLCALL vk_GenerateMipmaps(GPU_Renderer* renderer, GPU_Image* image)
     if(image == NULL)
         return;
     tex = (VkTex*)image->data;
-    flush_batch();
+    flush_batch_using(tex);
     while((tex->res.w >> levels) || (tex->res.h >> levels))
         levels++;
     if(tex->res.levels != levels)
@@ -535,6 +533,7 @@ static GPU_Image* SDLCALL vk_CopyImage(GPU_Renderer* renderer, GPU_Image* image)
 
     if(image == NULL)
         return NULL;
+    flush_batch_using((VkTex*)image->data);  // It may be drawn into
     result = vk_CreateImage(renderer, image->texture_w, image->texture_h, image->format);
     if(result == NULL)
         return NULL;
@@ -568,7 +567,7 @@ static GPU_bool SDLCALL vk_ReplaceImage(GPU_Renderer* renderer, GPU_Image* image
     from = clamp_rect(surface_rect, surface->w, surface->h);
     if(from.w <= 0 || from.h <= 0)
         return GPU_FALSE;
-    flush_batch();
+    flush_batch_using((VkTex*)image->data);
     memset(&res, 0, sizeof(res));
     if(!create_resources(&res, from.w, from.h, 1))
     {
@@ -642,7 +641,7 @@ static void SDLCALL vk_SetImageFilter(GPU_Renderer* renderer, GPU_Image* image, 
 {
     if(image == NULL || renderer != image->renderer || filter > GPU_FILTER_LINEAR_MIPMAP)
         return;
-    flush_batch();
+    flush_batch_using((VkTex*)image->data);
     image->filter_mode = filter;  // The descriptor set follows on the next draw
 }
 
@@ -650,7 +649,7 @@ static void SDLCALL vk_SetWrapMode(GPU_Renderer* renderer, GPU_Image* image, GPU
 {
     if(image == NULL || renderer != image->renderer || wrap_mode_x > GPU_WRAP_MIRRORED || wrap_mode_y > GPU_WRAP_MIRRORED)
         return;
-    flush_batch();
+    flush_batch_using((VkTex*)image->data);
     image->wrap_mode_x = wrap_mode_x;
     image->wrap_mode_y = wrap_mode_y;
 }
@@ -736,7 +735,6 @@ static GPU_Image* SDLCALL vk_CopyImageFromTarget(GPU_Renderer* renderer, GPU_Tar
 
     if(target == NULL)
         return NULL;
-    flush_batch();
     if(target->image != NULL)
         return vk_CopyImage(renderer, target->image);
     surface = vk_CopySurfaceFromTarget(renderer, target);

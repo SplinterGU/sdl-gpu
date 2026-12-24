@@ -589,6 +589,24 @@ static GPU_bool record_state(GPU_Renderer* renderer, GPU_Target* target, VkPipel
     return GPU_TRUE;
 }
 
+// Marks a texture as part of the batch being filled
+static void mark_pending(VkTex* tex)
+{
+    if(tex != NULL)
+        tex->pending = vk.drawn + 1;
+}
+
+// A shader of the program reads the texture units
+static void mark_units_pending(void)
+{
+    int i;
+    if(vk.program == NULL)
+        return;
+    for(i = 0; i < MAX_TEXTURE_UNITS; i++)
+        if(vk.units[i] != NULL)
+            mark_pending((VkTex*)vk.units[i]->data);
+}
+
 static void flush_quads(void)
 {
     GPU_Target* target = vk.batch.target;
@@ -596,6 +614,7 @@ static void flush_quads(void)
     if(target == NULL)
         return;
     vk.batch.target = NULL;
+    vk.drawn++;
     if(record_state(target->renderer, target, vk.batch.pipeline, vk.batch.set, vk.batch.image))
     {
         VkCommandBuffer cmd = commands();
@@ -610,6 +629,13 @@ static void flush_batch(void)
 {
     flush_quads();
     flush_shapes();
+}
+
+// For a change to a texture: the pending batch is only recorded early if the texture is in it
+static void flush_batch_using(const VkTex* tex)
+{
+    if(tex->pending > vk.drawn)
+        flush_batch();
 }
 
 // Room for the four vertices of a textured quad, joining the pending batch when the state allows it
@@ -638,6 +664,9 @@ static float* add_quad(GPU_Renderer* renderer, GPU_Image* image, GPU_Target* tar
         vk.batch.buffer = buffer;
         vk.batch.offset = offset;
         vk.batch.quads = 0;
+        mark_pending((VkTex*)image->data);
+        mark_pending(target_tex(target));
+        mark_units_pending();
     }
     vk.batch.quads++;
     return vertices;

@@ -11,7 +11,13 @@
     #define _WINGDI_H
     #endif
     
+    #ifdef __lv2ppu__
+    // RSXGL: OpenGL 3.1 core, linked directly, no GLEW
+    #define GL3_PROTOTYPES
+    #include <GL3/gl3.h>
+    #else
     #include "glew.h"
+    #endif
 	
 	#if defined(GL_EXT_bgr) && !defined(GL_BGR)
 		#define GL_BGR GL_BGR_EXT
@@ -193,6 +199,13 @@ typedef struct ContextData_OpenGL_3
     unsigned int quad_IBO;          // Static 0,1,2,0,2,3... indices, uploaded once
     int stream_locs[3];             // Attribute locations currently set up in blit_VAO
     GPU_bool stream_attributes_set;
+
+    // The window is drawn into this framebuffer and copied to the real one on flip (0: drawn directly)
+    unsigned int window_fbo;
+    unsigned int window_default_fbo;
+    unsigned int window_color;
+    unsigned int window_depth;
+    int window_fbo_w, window_fbo_h;
 } ContextData_OpenGL_3;
 
 typedef struct ImageData_OpenGL_3
@@ -201,6 +214,7 @@ typedef struct ImageData_OpenGL_3
     GPU_bool owns_handle;
 	Uint32 handle;
 	Uint32 format;
+    Uint64 pending;  // Batch that reads it: not drawn yet while above the count of batches drawn
 } ImageData_OpenGL_3;
 
 typedef struct TargetData_OpenGL_3

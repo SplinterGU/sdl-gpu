@@ -267,7 +267,18 @@ static char shader_message[256];
 
 static GPU_bool isExtensionSupported(const char* extension_str)
 {
-#ifdef SDL_GPU_USE_OPENGL
+#if defined(__lv2ppu__)
+    // no GLEW: what RSXGL (OpenGL 3.1 core) provides of the ones asked here
+    static const char* const provided[] = { "GL_ARB_texture_non_power_of_two", "GL_ARB_framebuffer_object",
+                                            "GL_ARB_texture_mirrored_repeat", "GL_ARB_vertex_shader", "GL_ARB_fragment_shader" };
+    size_t i;
+    for(i = 0; i < sizeof(provided) / sizeof(provided[0]); ++i)
+    {
+        if(strcmp(extension_str, provided[i]) == 0)
+            return GPU_TRUE;
+    }
+    return GPU_FALSE;
+#elif defined(SDL_GPU_USE_OPENGL)
     return glewIsExtensionSupported(extension_str);
 #else
     // As suggested by Mesa3D.org
@@ -622,6 +633,134 @@ static void extBindFramebuffer(GPU_Renderer* renderer, GLuint handle)
 }
 
 
+// Window framebuffer: the frame is drawn into an image of our own, so it survives the flip and can be read back
+// (not on PS3: RSXGL has no glBlitFramebuffer)
+#if !defined(__lv2ppu__) && (defined(SDL_GPU_USE_OPENGL) || (defined(SDL_GPU_USE_GLES) && SDL_GPU_GLES_MAJOR_VERSION >= 3))
+#define SDL_GPU_HAS_WINDOW_FBO
+#endif
+
+// Binds again the framebuffer of what the renderer believes is bound
+static void bindActiveFramebuffer(GPU_Target* target)
+{
+#ifdef SDL_GPU_HAS_WINDOW_FBO
+    GPU_Target* active = target->context->active_target;
+    glBindFramebufferPROC(GL_FRAMEBUFFER, ((GPU_TARGET_DATA*)(active != NULL? active : target)->data)->handle);
+#else
+    (void)target;
+#endif
+}
+
+static void freeWindowFramebuffer(GPU_Target* target)
+{
+#ifdef SDL_GPU_HAS_WINDOW_FBO
+    GPU_CONTEXT_DATA* cdata = (GPU_CONTEXT_DATA*)target->context->data;
+    if(cdata->window_fbo == 0)
+        return;
+    glBindFramebufferPROC(GL_FRAMEBUFFER, cdata->window_default_fbo);
+    glDeleteFramebuffersPROC(1, &cdata->window_fbo);
+    glDeleteRenderbuffers(1, &cdata->window_color);
+    if(cdata->window_depth != 0)
+        glDeleteRenderbuffers(1, &cdata->window_depth);
+    cdata->window_fbo = cdata->window_color = cdata->window_depth = 0;
+    ((GPU_TARGET_DATA*)target->data)->handle = cdata->window_default_fbo;
+    bindActiveFramebuffer(target);
+#else
+    (void)target;
+#endif
+}
+
+// Creates or resizes it to the window target size.  Call with the window's context current.
+static void updateWindowFramebuffer(GPU_Renderer* renderer, GPU_Target* target)
+{
+#ifdef SDL_GPU_HAS_WINDOW_FBO
+    GPU_CONTEXT_DATA* cdata;
+    int alpha = 0, depth = 0, stencil = 0, samples = 0, width, height;
+    GLint bound_renderbuffer = 0;
+
+    if(target == NULL || target->context == NULL || target->context->context == NULL)
+        return;
+    cdata = (GPU_CONTEXT_DATA*)target->context->data;
+    width = target->context->drawable_w;
+    height = target->context->drawable_h;
+    if(cdata->window_fbo != 0 && cdata->window_fbo_w == width && cdata->window_fbo_h == height)
+        return;
+
+    renderer->impl->FlushBlitBuffer(renderer);
+    freeWindowFramebuffer(target);
+
+    SDL_GL_GetAttribute(SDL_GL_MULTISAMPLESAMPLES, &samples);
+#ifdef SDL_GPU_USE_OPENGL
+    if(glBlitFramebuffer == NULL)
+        return;
+#endif
+    if(!(renderer->enabled_features & GPU_FEATURE_RENDER_TARGETS) || samples > 0 || width < 1 || height < 1)
+        return;  // Drawn directly, as before
+
+    SDL_GL_GetAttribute(SDL_GL_ALPHA_SIZE, &alpha);
+    SDL_GL_GetAttribute(SDL_GL_DEPTH_SIZE, &depth);
+    SDL_GL_GetAttribute(SDL_GL_STENCIL_SIZE, &stencil);
+
+    cdata->window_default_fbo = ((GPU_TARGET_DATA*)target->data)->handle;
+    glGetIntegerv(GL_RENDERBUFFER_BINDING, &bound_renderbuffer);
+
+    glGenFramebuffersPROC(1, &cdata->window_fbo);
+    glBindFramebufferPROC(GL_FRAMEBUFFER, cdata->window_fbo);
+    glGenRenderbuffers(1, &cdata->window_color);
+    glBindRenderbuffer(GL_RENDERBUFFER, cdata->window_color);
+    glRenderbufferStorage(GL_RENDERBUFFER, alpha > 0? GL_RGBA8 : GL_RGB8, width, height);
+    glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, cdata->window_color);
+    if(depth > 0)
+    {
+        glGenRenderbuffers(1, &cdata->window_depth);
+        glBindRenderbuffer(GL_RENDERBUFFER, cdata->window_depth);
+        glRenderbufferStorage(GL_RENDERBUFFER, stencil > 0? GL_DEPTH24_STENCIL8 : GL_DEPTH_COMPONENT24, width, height);
+        glFramebufferRenderbuffer(GL_FRAMEBUFFER, stencil > 0? GL_DEPTH_STENCIL_ATTACHMENT : GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, cdata->window_depth);
+    }
+    glBindRenderbuffer(GL_RENDERBUFFER, bound_renderbuffer);
+
+    cdata->window_fbo_w = width;
+    cdata->window_fbo_h = height;
+    ((GPU_TARGET_DATA*)target->data)->handle = cdata->window_fbo;
+
+    if(glCheckFramebufferStatusPROC(GL_FRAMEBUFFER) != GL_FRAMEBUFFER_COMPLETE)
+    {
+        GPU_PushErrorCode("GPU_CreateTargetFromWindow", GPU_ERROR_BACKEND_ERROR, "Failed to create the window framebuffer.");
+        freeWindowFramebuffer(target);
+        return;
+    }
+    glClear(GL_COLOR_BUFFER_BIT);
+    bindActiveFramebuffer(target);
+#else
+    (void)renderer;
+    (void)target;
+#endif
+}
+
+// Copies the frame to the real window framebuffer, leaving the GL state as it was
+static void presentWindowFramebuffer(GPU_Target* target)
+{
+#ifdef SDL_GPU_HAS_WINDOW_FBO
+    GPU_CONTEXT_DATA* cdata = (GPU_CONTEXT_DATA*)target->context->data;
+    GLboolean scissor;
+    int w, h;
+
+    if(cdata->window_fbo == 0)
+        return;
+    SDL_GL_GetDrawableSize(SDL_GetWindowFromID(target->context->windowID), &w, &h);
+    scissor = glIsEnabled(GL_SCISSOR_TEST);
+    if(scissor)
+        glDisable(GL_SCISSOR_TEST);
+    glBindFramebufferPROC(GL_READ_FRAMEBUFFER, cdata->window_fbo);
+    glBindFramebufferPROC(GL_DRAW_FRAMEBUFFER, cdata->window_default_fbo);
+    glBlitFramebuffer(0, 0, cdata->window_fbo_w, cdata->window_fbo_h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
+    bindActiveFramebuffer(target);
+    if(scissor)
+        glEnable(GL_SCISSOR_TEST);
+#else
+    (void)target;
+#endif
+}
+
 static_inline GPU_bool isPowerOfTwo(unsigned int x)
 {
     return ((x != 0) && !(x & (x - 1)));
@@ -635,6 +774,16 @@ static_inline unsigned int getNearestPowerOf2(unsigned int n)
         x <<= 1;
     }
     return x;
+}
+
+// Batches drawn so far.  An image added to the pending batch is marked with the next number, so data->pending above
+// this means it is in that batch
+static Uint64 drawn_batches = 0;
+
+// Shapes read no texture here, and drawing into the image being changed is told by isCurrentTarget()
+static_inline void markShapesPending(GPU_Renderer* renderer)
+{
+    (void)renderer;
 }
 
 static void bindTexture(GPU_Renderer* renderer, GPU_Image* image)
@@ -734,6 +883,33 @@ static_inline GPU_bool isCurrentTarget(GPU_Renderer* renderer, GPU_Target* targe
 {
     return (target == renderer->current_context_target->context->active_target
             || renderer->current_context_target->context->active_target == NULL);
+}
+
+// Binds an image to change its pixels.  The pending batch is drawn first only if that image is in it, read or written
+// (a custom shader may read any texture unit, so then always); otherwise it stays pending, and after the change
+// restorePendingTexture() gives it its texture back
+static void bindTextureToChange(GPU_Renderer* renderer, GPU_Image* image)
+{
+    GPU_Context* context = renderer->current_context_target->context;
+    GPU_IMAGE_DATA* data = (GPU_IMAGE_DATA*)image->data;
+
+    if(data->pending > drawn_batches
+       || (context->current_shader_program != context->default_textured_shader_program
+           && context->current_shader_program != context->default_untextured_shader_program)
+       || (image->target != NULL && isCurrentTarget(renderer, image->target)))
+        renderer->impl->FlushBlitBuffer(renderer);
+    glBindTexture(GL_TEXTURE_2D, data->handle);
+}
+
+// Asks OpenGL nothing: a query of the binding can wait for the driver
+static void restorePendingTexture(GPU_Renderer* renderer)
+{
+    GPU_CONTEXT_DATA* cdata = (GPU_CONTEXT_DATA*)renderer->current_context_target->context->data;
+
+    if(cdata->blit_buffer_num_vertices > 0 && cdata->last_use_texturing && cdata->last_image != NULL)
+        glBindTexture(GL_TEXTURE_2D, ((GPU_IMAGE_DATA*)cdata->last_image->data)->handle);
+    else
+        cdata->last_image = NULL;  // The next draw binds its own
 }
 
 static_inline void flushAndClearBlitBufferIfCurrentFramebuffer(GPU_Renderer* renderer, GPU_Target* target)
@@ -1659,7 +1835,7 @@ static GPU_Target* CreateTargetFromWindow(GPU_Renderer* renderer, Uint32 windowI
     cdata->last_depth_test = GPU_FALSE;
     cdata->last_depth_write = GPU_TRUE;
 
-    #ifdef SDL_GPU_USE_OPENGL
+    #if defined(SDL_GPU_USE_OPENGL) && !defined(__lv2ppu__)
     glewExperimental = GL_TRUE;  // Force GLEW to get exported functions instead of checking via extension string
     err = glewInit();
     if (GLEW_OK != err)
@@ -1672,6 +1848,8 @@ static GPU_Target* CreateTargetFromWindow(GPU_Renderer* renderer, Uint32 windowI
     #endif
 
     renderer->impl->MakeCurrent(renderer, target, target->context->windowID);
+
+    freeWindowFramebuffer(target);  // A repurposed target has one
 
     framebuffer_handle = 0;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer_handle);
@@ -1897,6 +2075,8 @@ static GPU_Target* CreateTargetFromWindow(GPU_Renderer* renderer, Uint32 windowI
     #endif
     #endif
 
+    updateWindowFramebuffer(renderer, target);
+
     return target;
 }
 
@@ -1976,6 +2156,7 @@ static void MakeCurrent(GPU_Renderer* renderer, GPU_Target* target, Uint32 windo
                 get_drawable_dimensions(window, &target->context->drawable_w, &target->context->drawable_h);
                 target->base_w = (Uint16)target->context->drawable_w;
                 target->base_h = (Uint16)target->context->drawable_h;
+                updateWindowFramebuffer(renderer, target);
             }
 
             // Reset the camera for this window
@@ -2143,6 +2324,7 @@ static GPU_bool SetWindowResolution(GPU_Renderer* renderer, Uint16 w, Uint16 h)
     // Update base dimensions
     target->base_w = (Uint16)target->context->drawable_w;
     target->base_h = (Uint16)target->context->drawable_h;
+    updateWindowFramebuffer(renderer, target);
 
     // Resets virtual resolution
     target->w = target->base_w;
@@ -2271,6 +2453,7 @@ static GPU_bool SetFullscreen(GPU_Renderer* renderer, GPU_bool enable_fullscreen
         // Update window dims
         get_target_window_dimensions(target, &target->context->window_w, &target->context->window_h);
         get_target_drawable_dimensions(target, &target->context->drawable_w, &target->context->drawable_h);
+        updateWindowFramebuffer(renderer, target);
 
         // If virtual res is not set, we need to update the target dims and reset stuff that no longer is right
         if(!target->using_virtual_resolution)
@@ -2448,6 +2631,7 @@ static GPU_Image* CreateUninitializedImage(GPU_Renderer* renderer, Uint16 w, Uin
     result->refcount = 1;
     data = (GPU_IMAGE_DATA*)SDL_malloc(sizeof(GPU_IMAGE_DATA));
     data->refcount = 1;
+    data->pending = 0;
     result->target = NULL;
     result->renderer = renderer;
     result->context_target = renderer->current_context_target;
@@ -2705,6 +2889,7 @@ static GPU_Image* CreateImageUsingTexture(GPU_Renderer* renderer, GPU_TextureHan
 
     data = (GPU_IMAGE_DATA*)SDL_malloc(sizeof(GPU_IMAGE_DATA));
     data->refcount = 1;
+    data->pending = 0;
     data->handle = (GLuint)handle;
     data->owns_handle = take_ownership;
     data->format = gl_format;
@@ -2779,6 +2964,21 @@ static GPU_bool readTargetPixels(GPU_Renderer* renderer, GPU_Target* source, GLi
 
     if(SetActiveTarget(renderer, source))
     {
+#ifdef SDL_GPU_USE_GLES
+        // OpenGL ES only guarantees RGBA here: read an RGB target as RGBA and drop the alpha
+        if(format == GL_RGB)
+        {
+            size_t i, count = (size_t)source->base_w * source->base_h;
+            GLubyte* rgba = (GLubyte*)SDL_malloc(count * 4);
+            if(rgba == NULL)
+                return GPU_FALSE;
+            glReadPixels(0, 0, source->base_w, source->base_h, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+            for(i = 0; i < count; ++i)
+                memcpy(pixels + i*3, rgba + i*4, 3);
+            SDL_free(rgba);
+            return GPU_TRUE;
+        }
+#endif
         glReadPixels(0, 0, source->base_w, source->base_h, format, GL_UNSIGNED_BYTE, pixels);
         return GPU_TRUE;
     }
@@ -2787,7 +2987,7 @@ static GPU_bool readTargetPixels(GPU_Renderer* renderer, GPU_Target* source, GLi
 
 static GPU_bool readImagePixels(GPU_Renderer* renderer, GPU_Image* source, GLint format, GLubyte* pixels)
 {
-#ifdef SDL_GPU_USE_GLES
+#if defined(SDL_GPU_USE_GLES) || defined(__lv2ppu__)
 	GPU_bool created_target;
 	GPU_bool result;
 #endif
@@ -2796,7 +2996,7 @@ static GPU_bool readImagePixels(GPU_Renderer* renderer, GPU_Image* source, GLint
         return GPU_FALSE;
 
     // No glGetTexImage() in OpenGLES
-    #ifdef SDL_GPU_USE_GLES
+    #if defined(SDL_GPU_USE_GLES) || defined(__lv2ppu__)
     // Load up the target
     created_target = GPU_FALSE;
     if(source->target == NULL)
@@ -3035,13 +3235,29 @@ static SDL_Surface* CopySurfaceFromImage(GPU_Renderer* renderer, GPU_Image* imag
 
 
 
+// The masks in this file describe the order of the bytes as little endian values
+static_inline Uint32 gl_order_mask(Uint32 mask, int bytes)
+{
+#if SDL_BYTEORDER == SDL_BIG_ENDIAN
+    return bytes == 4? SDL_Swap32(mask) : bytes == 3? SDL_Swap32(mask) >> 8 : mask;
+#else
+    (void)bytes;
+    return mask;
+#endif
+}
+
 // Returns 0 if a direct conversion (asking OpenGL to do it) is safe.  Returns 1 if a copy is needed.  Returns -1 on error.
 // The surfaceFormatResult is used to specify what direct conversion format the surface pixels are in (source format).
 #ifdef SDL_GPU_USE_GLES
 // OpenGLES does not do direct conversion.  Internal format (glFormat) and original format (surfaceFormatResult) must be the same.
 static int compareFormats(GPU_Renderer* renderer, GLenum glFormat, SDL_Surface* surface, GLenum* surfaceFormatResult)
 {
-    SDL_PixelFormat* format = surface->format;
+    SDL_PixelFormat ordered = *surface->format;
+    SDL_PixelFormat* format = &ordered;
+    ordered.Rmask = gl_order_mask(ordered.Rmask, ordered.BytesPerPixel);
+    ordered.Gmask = gl_order_mask(ordered.Gmask, ordered.BytesPerPixel);
+    ordered.Bmask = gl_order_mask(ordered.Bmask, ordered.BytesPerPixel);
+    ordered.Amask = gl_order_mask(ordered.Amask, ordered.BytesPerPixel);
     switch(glFormat)
     {
         // 3-channel formats
@@ -3110,7 +3326,12 @@ static int compareFormats(GPU_Renderer* renderer, GLenum glFormat, SDL_Surface* 
 //GL_RGB/GL_RGBA and Surface format
 static int compareFormats(GPU_Renderer* renderer, GLenum glFormat, SDL_Surface* surface, GLenum* surfaceFormatResult)
 {
-    SDL_PixelFormat* format = surface->format;
+    SDL_PixelFormat ordered = *surface->format;
+    SDL_PixelFormat* format = &ordered;
+    ordered.Rmask = gl_order_mask(ordered.Rmask, ordered.BytesPerPixel);
+    ordered.Gmask = gl_order_mask(ordered.Gmask, ordered.BytesPerPixel);
+    ordered.Bmask = gl_order_mask(ordered.Bmask, ordered.BytesPerPixel);
+    ordered.Amask = gl_order_mask(ordered.Amask, ordered.BytesPerPixel);
     switch(glFormat)
     {
         // 3-channel formats
@@ -3240,6 +3461,10 @@ static SDL_PixelFormat* AllocFormat(GLenum glFormat)
     }
 
     //GPU_LogError("AllocFormat(): %d, Masks: %X %X %X %X\n", glFormat, Rmask, Gmask, Bmask, Amask);
+    Rmask = gl_order_mask(Rmask, channels);
+    Gmask = gl_order_mask(Gmask, channels);
+    Bmask = gl_order_mask(Bmask, channels);
+    Amask = gl_order_mask(Amask, channels);
 
     result = (SDL_PixelFormat*)SDL_malloc(sizeof(SDL_PixelFormat));
     memset(result, 0, sizeof(SDL_PixelFormat));
@@ -3566,10 +3791,7 @@ static void UpdateImage(GPU_Renderer* renderer, GPU_Image* image, const GPU_Rect
     }
 
 
-    changeTexturing(renderer, 1);
-    if(image->target != NULL && isCurrentTarget(renderer, image->target))
-        renderer->impl->FlushBlitBuffer(renderer);
-    bindTexture(renderer, image);
+    bindTextureToChange(renderer, image);
     alignment = 8;
     while(newSurface->pitch % alignment)
         alignment >>= 1;
@@ -3585,6 +3807,7 @@ static void UpdateImage(GPU_Renderer* renderer, GPU_Image* image, const GPU_Rect
     pixels += (int)(newSurface->pitch * sourceRect.y + (newSurface->format->BytesPerPixel)*sourceRect.x);
 
     upload_texture(pixels, updateRect, original_format, alignment, newSurface->pitch/newSurface->format->BytesPerPixel, newSurface->pitch, newSurface->format->BytesPerPixel);
+    restorePendingTexture(renderer);
 
     // Delete temporary surface
     if(surface != newSurface)
@@ -3644,15 +3867,13 @@ static void UpdateImageBytes(GPU_Renderer* renderer, GPU_Image* image, const GPU
     }
 
 
-    changeTexturing(renderer, 1);
-    if(image->target != NULL && isCurrentTarget(renderer, image->target))
-        renderer->impl->FlushBlitBuffer(renderer);
-    bindTexture(renderer, image);
+    bindTextureToChange(renderer, image);
     alignment = 8;
     while(bytes_per_row % alignment)
         alignment >>= 1;
 
     upload_texture(bytes, updateRect, original_format, alignment, bytes_per_row / image->bytes_per_pixel, bytes_per_row, image->bytes_per_pixel);
+    restorePendingTexture(renderer);
 }
 
 
@@ -4155,6 +4376,9 @@ static void FreeTarget(GPU_Renderer* renderer, GPU_Target* target)
     }
 
 
+    if(target->context != NULL)
+        freeWindowFramebuffer(target);
+
     // Release renderer data reference
     FreeTargetData(renderer, (GPU_TARGET_DATA*)target->data);
 
@@ -4454,6 +4678,7 @@ static void Blit(GPU_Renderer* renderer, GPU_Image* image, GPU_Rect* src_rect, G
     SET_INDEXED_VERTEX(3);
 
     cdata->blit_buffer_num_vertices += GPU_BLIT_BUFFER_VERTICES_PER_SPRITE;
+    ((GPU_IMAGE_DATA*)image->data)->pending = drawn_batches + 1;
 }
 
 
@@ -4731,6 +4956,7 @@ static void BlitTransformX(GPU_Renderer* renderer, GPU_Image* image, GPU_Rect* s
     SET_INDEXED_VERTEX(3);
 
     cdata->blit_buffer_num_vertices += GPU_BLIT_BUFFER_VERTICES_PER_SPRITE;
+    ((GPU_IMAGE_DATA*)image->data)->pending = drawn_batches + 1;
 }
 
 
@@ -4935,7 +5161,11 @@ static unsigned short stream_quad_indices[GPU_STREAM_QUADS * 6];
 
 static GPU_bool stream_supported(void)
 {
+#ifdef __lv2ppu__
+    return GPU_FALSE;
+#else
     return (GLEW_VERSION_3_0 || GLEW_ARB_map_buffer_range) && (GLEW_VERSION_3_2 || GLEW_ARB_draw_elements_base_vertex);
+#endif
 }
 
 // Must be called with blit_VAO bound, before anything else uses it
@@ -5353,15 +5583,14 @@ static void GenerateMipmaps(GPU_Renderer* renderer, GPU_Image* image)
     if(image == NULL)
         return;
 
-    if(image->target != NULL && isCurrentTarget(renderer, image->target))
-        renderer->impl->FlushBlitBuffer(renderer);
-    bindTexture(renderer, image);
+    bindTextureToChange(renderer, image);
     glGenerateMipmapPROC(GL_TEXTURE_2D);
     image->has_mipmaps = GPU_TRUE;
 
     glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &filter);
     if(filter == GL_LINEAR)
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_NEAREST);
+    restorePendingTexture(renderer);
     #endif
 }
 
@@ -5956,6 +6185,7 @@ static void FlushBlitBuffer(GPU_Renderer* renderer)
 
         cdata->blit_buffer_num_vertices = 0;
         cdata->index_buffer_num_vertices = 0;
+        drawn_batches++;
 
         unsetClipRect(renderer, dest);
     }
@@ -5968,6 +6198,7 @@ static void Flip(GPU_Renderer* renderer, GPU_Target* target)
     if(target != NULL && target->context != NULL)
     {
         makeContextCurrent(renderer, target);
+        presentWindowFramebuffer(renderer->current_context_target);
 
     #ifdef SDL_GPU_USE_SDL2
         SDL_GL_SwapWindow(SDL_GetWindowFromID(renderer->current_context_target->context->windowID));
@@ -6864,7 +7095,7 @@ static void SetAttributef(GPU_Renderer* renderer, int location, float value)
     if(renderer->current_context_target->context->current_shader_program == 0)
         return;
 
-    #ifdef SDL_GPU_USE_OPENGL
+    #if defined(SDL_GPU_USE_OPENGL) && !defined(__lv2ppu__)
     if(apply_Intel_attrib_workaround && location == 0)
     {
         apply_Intel_attrib_workaround = GPU_FALSE;
@@ -6891,7 +7122,7 @@ static void SetAttributei(GPU_Renderer* renderer, int location, int value)
     if(renderer->current_context_target->context->current_shader_program == 0)
         return;
 
-    #ifdef SDL_GPU_USE_OPENGL
+    #if defined(SDL_GPU_USE_OPENGL) && !defined(__lv2ppu__)
     if(apply_Intel_attrib_workaround && location == 0)
     {
         apply_Intel_attrib_workaround = GPU_FALSE;
@@ -6918,7 +7149,7 @@ static void SetAttributeui(GPU_Renderer* renderer, int location, unsigned int va
     if(renderer->current_context_target->context->current_shader_program == 0)
         return;
 
-    #ifdef SDL_GPU_USE_OPENGL
+    #if defined(SDL_GPU_USE_OPENGL) && !defined(__lv2ppu__)
     if(apply_Intel_attrib_workaround && location == 0)
     {
         apply_Intel_attrib_workaround = GPU_FALSE;
@@ -6947,7 +7178,7 @@ static void SetAttributefv(GPU_Renderer* renderer, int location, int num_element
     if(renderer->current_context_target->context->current_shader_program == 0)
         return;
 
-    #ifdef SDL_GPU_USE_OPENGL
+    #if defined(SDL_GPU_USE_OPENGL) && !defined(__lv2ppu__)
     if(apply_Intel_attrib_workaround && location == 0)
     {
         apply_Intel_attrib_workaround = GPU_FALSE;
@@ -6988,7 +7219,7 @@ static void SetAttributeiv(GPU_Renderer* renderer, int location, int num_element
     if(renderer->current_context_target->context->current_shader_program == 0)
         return;
 
-    #ifdef SDL_GPU_USE_OPENGL
+    #if defined(SDL_GPU_USE_OPENGL) && !defined(__lv2ppu__)
     if(apply_Intel_attrib_workaround && location == 0)
     {
         apply_Intel_attrib_workaround = GPU_FALSE;
@@ -7030,7 +7261,7 @@ static void SetAttributeuiv(GPU_Renderer* renderer, int location, int num_elemen
     if(renderer->current_context_target->context->current_shader_program == 0)
         return;
 
-    #ifdef SDL_GPU_USE_OPENGL
+    #if defined(SDL_GPU_USE_OPENGL) && !defined(__lv2ppu__)
     if(apply_Intel_attrib_workaround && location == 0)
     {
         apply_Intel_attrib_workaround = GPU_FALSE;

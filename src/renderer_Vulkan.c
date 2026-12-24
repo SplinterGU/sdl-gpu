@@ -99,6 +99,7 @@ typedef struct VkTex
     int refcount;
     GPU_bool opaque;    // RGB image: alpha is always 1
     GPU_bool external;  // res.image and res.view belong to someone else (GPU_CreateImageUsingTexture)
+    Uint64 pending;     // Batch that reads or writes on it: not recorded yet while above vk.drawn
     struct VkTex* prev;
     struct VkTex* next;
 } VkTex;
@@ -249,6 +250,7 @@ static struct
         Uint32 quads;
         GPU_Image* image;
     } batch;
+    Uint64 drawn;  // Batches recorded so far
     SDL_bool loaded_library;
 } vk;
 
@@ -937,7 +939,11 @@ static void SDLCALL vk_FreeTarget(GPU_Renderer* renderer, GPU_Target* target)
         target->refcount--;
         return;
     }
-    flush_batch();
+    // The window always; the target of an image only if the pending batch draws into it or reads it
+    if(target->context != NULL)
+        flush_batch();
+    else if(target->image != NULL)
+        flush_batch_using((VkTex*)target->image->data);
     if(target->context != NULL)
     {
         if(target == renderer->current_context_target)

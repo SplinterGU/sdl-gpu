@@ -78,6 +78,13 @@ typedef struct ContextData_GLES_1
 	unsigned short* index_buffer;  // Indexes into the blit buffer so we can use 4 vertices for every 2 triangles (1 quad)
 	unsigned int index_buffer_num_vertices;
 	unsigned int index_buffer_max_num_vertices;
+
+    // The window is drawn into this framebuffer and copied to the real one on flip (0: drawn directly)
+    unsigned int window_fbo;
+    unsigned int window_default_fbo;
+    unsigned int window_color;
+    unsigned int window_depth;
+    int window_fbo_w, window_fbo_h;
 } ContextData_GLES_1;
 
 typedef struct ImageData_GLES_1
@@ -86,6 +93,7 @@ typedef struct ImageData_GLES_1
     GPU_bool owns_handle;
 	Uint32 handle;
 	Uint32 format;
+    Uint64 pending;  // Batch that reads it: not drawn yet while above the count of batches drawn
 } ImageData_GLES_1;
 
 typedef struct TargetData_GLES_1
