@@ -5114,6 +5114,65 @@ static_inline void submit_buffer_data(int bytes, float* values, int bytes_indice
 
 static void SetAttributefv(GPU_Renderer* renderer, int location, int num_elements, float* value);
 
+#ifdef __lv2ppu__
+// PS3: a glBufferData per draw call frees and allocates again, so two draws of one frame can get the same address, and
+// a vertex cache keyed by address (RPCS3) draws the second with the vertices of the first. Vertices and indices are
+// appended to a ring instead. RSXGL's glBufferSubData and glMapBufferRange wait for the GPU: the buffer is mapped once,
+// the pointer is kept and written directly. At the wrap glFinish makes sure the GPU is done with the old data.
+#define PS3_RING_VERTICES (2 * 1024 * 1024)
+#define PS3_RING_INDICES (512 * 1024)
+
+static GLuint ps3_ring_name[2];
+static char* ps3_ring_ptr[2];
+static unsigned int ps3_ring_at[2];
+static int ps3_ring_state = 0;   // 0 not made, 1 in use, -1 not available
+
+static GPU_bool ps3_ring_make(void)
+{
+    static const GLenum target[2] = {GL_ARRAY_BUFFER, GL_ELEMENT_ARRAY_BUFFER};
+    static const unsigned int size[2] = {PS3_RING_VERTICES, PS3_RING_INDICES};
+    int i;
+    ps3_ring_state = 1;
+    for(i = 0; i < 2; i++)
+    {
+        glGenBuffers(1, &ps3_ring_name[i]);
+        glBindBuffer(target[i], ps3_ring_name[i]);
+        glBufferData(target[i], size[i], NULL, GL_STREAM_DRAW);
+        ps3_ring_ptr[i] = (char*)glMapBuffer(target[i], GL_WRITE_ONLY);
+        if(ps3_ring_ptr[i] == NULL)
+            ps3_ring_state = -1;
+        else
+            glUnmapBuffer(target[i]);   // the storage stays where it is
+    }
+    printf("SDL_gpu PS3 vertex ring: %s (%p %p)\n", ps3_ring_state > 0 ? "on" : "not available", ps3_ring_ptr[0], ps3_ring_ptr[1]);
+    return ps3_ring_state > 0;
+}
+
+// Appends one flush and leaves both ring buffers bound. vbase and ibase are the offsets to draw from.
+static GPU_bool ps3_ring_upload(int bytes, const void* values, int index_bytes, const void* indices, char** vbase, char** ibase)
+{
+    if(ps3_ring_state == 0)
+        ps3_ring_make();
+    if(ps3_ring_state < 0 || bytes > PS3_RING_VERTICES || index_bytes > PS3_RING_INDICES)
+        return GPU_FALSE;
+    if(ps3_ring_at[0] + bytes > PS3_RING_VERTICES || ps3_ring_at[1] + index_bytes > PS3_RING_INDICES)
+    {
+        glFinish();
+        ps3_ring_at[0] = ps3_ring_at[1] = 0;
+    }
+    glBindBuffer(GL_ARRAY_BUFFER, ps3_ring_name[0]);
+    glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, ps3_ring_name[1]);
+    memcpy(ps3_ring_ptr[0] + ps3_ring_at[0], values, bytes);
+    if(indices != NULL && index_bytes > 0)
+        memcpy(ps3_ring_ptr[1] + ps3_ring_at[1], indices, index_bytes);
+    *vbase = (char*)0 + ps3_ring_at[0];
+    *ibase = (char*)0 + ps3_ring_at[1];
+    ps3_ring_at[0] += ((unsigned int)bytes + 127u) & ~127u;
+    ps3_ring_at[1] += ((unsigned int)index_bytes + 127u) & ~127u;
+    return GPU_TRUE;
+}
+#endif
+
 #ifdef SDL_GPU_USE_BUFFER_PIPELINE
 static void gpu_upload_modelviewprojection(GPU_Target* dest, GPU_Context* context)
 {
@@ -5504,9 +5563,17 @@ static void PrimitiveBatchV(GPU_Renderer* renderer, GPU_Image* image, GPU_Target
         #endif
 
         gpu_upload_modelviewprojection(target, context);
+        char* ps3_vbase = NULL;
+        char* ps3_ibase = NULL;
 
         if(values != NULL)
         {
+            GPU_bool ps3_ring = GPU_FALSE;
+#ifdef __lv2ppu__
+            ps3_ring = ps3_ring_upload(stride * num_vertices, values, sizeof(unsigned short)*(indices == NULL ? 0 : num_indices), indices, &ps3_vbase, &ps3_ibase);
+#endif
+            if(!ps3_ring)
+            {
             // Upload blit buffer to a single buffer object
             glBindBuffer(GL_ARRAY_BUFFER, cdata->blit_VBO[cdata->blit_VBO_flop]);
             cdata->blit_VBO_flop = !cdata->blit_VBO_flop;
@@ -5514,28 +5581,29 @@ static void PrimitiveBatchV(GPU_Renderer* renderer, GPU_Image* image, GPU_Target
 
             // Copy the whole blit buffer to the GPU
             submit_buffer_data(stride * num_vertices, values, sizeof(unsigned short)*num_indices, indices);  // Fills GPU buffer with data.
+            }
 
             // Specify the formatting of the blit buffer
             if(use_vertices)
             {
                 glEnableVertexAttribArray(context->current_shader_block.position_loc);  // Tell GL to use client-side attribute data
-                glVertexAttribPointer(context->current_shader_block.position_loc, size_vertices, GL_FLOAT, GL_FALSE, stride, 0);  // Tell how the data is formatted
+                glVertexAttribPointer(context->current_shader_block.position_loc, size_vertices, GL_FLOAT, GL_FALSE, stride, ps3_vbase);  // Tell how the data is formatted
             }
             if(use_texcoords)
             {
                 glEnableVertexAttribArray(context->current_shader_block.texcoord_loc);
-                glVertexAttribPointer(context->current_shader_block.texcoord_loc, size_texcoords, GL_FLOAT, GL_FALSE, stride, (void*)(offset_texcoords));
+                glVertexAttribPointer(context->current_shader_block.texcoord_loc, size_texcoords, GL_FLOAT, GL_FALSE, stride, ps3_vbase + offset_texcoords);
             }
             if(use_colors)
             {
                 glEnableVertexAttribArray(context->current_shader_block.color_loc);
                 if(use_byte_colors)
                 {
-                    glVertexAttribPointer(context->current_shader_block.color_loc, size_colors, GL_UNSIGNED_BYTE, GL_TRUE, stride, (void*)(offset_colors));
+                    glVertexAttribPointer(context->current_shader_block.color_loc, size_colors, GL_UNSIGNED_BYTE, GL_TRUE, stride, ps3_vbase + offset_colors);
                 }
                 else
                 {
-                    glVertexAttribPointer(context->current_shader_block.color_loc, size_colors, GL_FLOAT, GL_FALSE, stride, (void*)(offset_colors));
+                    glVertexAttribPointer(context->current_shader_block.color_loc, size_colors, GL_FLOAT, GL_FALSE, stride, ps3_vbase + offset_colors);
                 }
             }
             else
@@ -5551,7 +5619,7 @@ static void PrimitiveBatchV(GPU_Renderer* renderer, GPU_Image* image, GPU_Target
         if(indices == NULL)
             glDrawArrays(primitive_type, 0, num_indices);
         else
-            glDrawElements(primitive_type, num_indices, GL_UNSIGNED_SHORT, (void*)0);
+            glDrawElements(primitive_type, num_indices, GL_UNSIGNED_SHORT, (void*)ps3_ibase);
 
         // Disable the vertex arrays again
         if(use_vertices)
@@ -5930,6 +5998,12 @@ static void DoPartialFlush(GPU_Renderer* renderer, GPU_Target* dest, GPU_Context
             #endif
 
             gpu_upload_modelviewprojection(dest, context);
+            char* ps3_vbase = NULL;
+            char* ps3_ibase = NULL;
+            GPU_bool ps3_ring = GPU_FALSE;
+#ifdef __lv2ppu__
+            ps3_ring = ps3_ring_upload(GPU_BLIT_BUFFER_STRIDE * num_vertices, blit_buffer, sizeof(unsigned short)*num_indices, index_buffer, &ps3_vbase, &ps3_ibase);
+#endif
 
 #ifdef SDL_GPU_USE_STREAM_BUFFER
             GPU_bool streaming = stream_supported();
@@ -5952,6 +6026,13 @@ static void DoPartialFlush(GPU_Renderer* renderer, GPU_Target* dest, GPU_Context
             }
             else
 #endif
+            if(ps3_ring)
+            {
+#ifdef SDL_GPU_USE_STREAM_BUFFER
+                pointer_base = ps3_vbase;
+#endif
+            }
+            else
             {
             // Upload blit buffer to a single buffer object
             glBindBuffer(GL_ARRAY_BUFFER, cdata->blit_VBO[cdata->blit_VBO_flop]);
@@ -6001,7 +6082,7 @@ static void DoPartialFlush(GPU_Renderer* renderer, GPU_Target* dest, GPU_Context
                 glDrawElementsBaseVertex(cdata->last_shape, num_indices, GL_UNSIGNED_SHORT, (void*)0, (GLint)(stream_start / GPU_BLIT_BUFFER_STRIDE));
             else
 #endif
-                glDrawElements(cdata->last_shape, num_indices, GL_UNSIGNED_SHORT, (void*)0);
+                glDrawElements(cdata->last_shape, num_indices, GL_UNSIGNED_SHORT, (void*)ps3_ibase);
 
 #ifdef SDL_GPU_USE_STREAM_BUFFER
             if(fixed_attributes)
@@ -6086,6 +6167,14 @@ static void DoUntexturedFlush(GPU_Renderer* renderer, GPU_Target* dest, GPU_Cont
 
         gpu_upload_modelviewprojection(dest, context);
 
+        char* ps3_vbase = NULL;
+        char* ps3_ibase = NULL;
+        GPU_bool ps3_ring = GPU_FALSE;
+#ifdef __lv2ppu__
+        ps3_ring = ps3_ring_upload(GPU_BLIT_BUFFER_STRIDE * num_vertices, blit_buffer, sizeof(unsigned short)*num_indices, index_buffer, &ps3_vbase, &ps3_ibase);
+#endif
+        if(!ps3_ring)
+        {
         // Upload blit buffer to a single buffer object
         glBindBuffer(GL_ARRAY_BUFFER, cdata->blit_VBO[cdata->blit_VBO_flop]);
         cdata->blit_VBO_flop = !cdata->blit_VBO_flop;
@@ -6093,22 +6182,23 @@ static void DoUntexturedFlush(GPU_Renderer* renderer, GPU_Target* dest, GPU_Cont
 
         // Copy the whole blit buffer to the GPU
         submit_buffer_data(GPU_BLIT_BUFFER_STRIDE * num_vertices, blit_buffer, sizeof(unsigned short)*num_indices, index_buffer);  // Fills GPU buffer with data.
+        }
 
         // Specify the formatting of the blit buffer
         if(context->current_shader_block.position_loc >= 0)
         {
             glEnableVertexAttribArray(context->current_shader_block.position_loc);  // Tell GL to use client-side attribute data
-            glVertexAttribPointer(context->current_shader_block.position_loc, 2, GL_FLOAT, GL_FALSE, GPU_BLIT_BUFFER_STRIDE, 0);  // Tell how the data is formatted
+            glVertexAttribPointer(context->current_shader_block.position_loc, 2, GL_FLOAT, GL_FALSE, GPU_BLIT_BUFFER_STRIDE, ps3_vbase);  // Tell how the data is formatted
         }
         if(context->current_shader_block.color_loc >= 0)
         {
             glEnableVertexAttribArray(context->current_shader_block.color_loc);
-            glVertexAttribPointer(context->current_shader_block.color_loc, 4, GL_FLOAT, GL_FALSE, GPU_BLIT_BUFFER_STRIDE, (void*)(GPU_BLIT_BUFFER_COLOR_OFFSET * sizeof(float)));
+            glVertexAttribPointer(context->current_shader_block.color_loc, 4, GL_FLOAT, GL_FALSE, GPU_BLIT_BUFFER_STRIDE, ps3_vbase + GPU_BLIT_BUFFER_COLOR_OFFSET * sizeof(float));
         }
 
         upload_attribute_data(cdata, num_vertices);
 
-        glDrawElements(cdata->last_shape, num_indices, GL_UNSIGNED_SHORT, (void*)0);
+        glDrawElements(cdata->last_shape, num_indices, GL_UNSIGNED_SHORT, (void*)ps3_ibase);
 
         // Disable the vertex arrays again
         if(context->current_shader_block.position_loc >= 0)
