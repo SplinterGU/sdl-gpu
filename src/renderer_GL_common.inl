@@ -2388,10 +2388,17 @@ static void UnsetVirtualResolution(GPU_Renderer* renderer, GPU_Target* target)
 	GPU_ResetProjection(target);
 }
 
+#ifdef __lv2ppu__
+static void ps3_ring_reset(void);
+#endif
+
 static void Quit(GPU_Renderer* renderer)
 {
     renderer->impl->FreeTarget(renderer, renderer->current_context_target);
     renderer->current_context_target = NULL;
+#ifdef __lv2ppu__
+    ps3_ring_reset();   // the ring buffers go with the context
+#endif
 }
 
 
@@ -5126,6 +5133,13 @@ static GLuint ps3_ring_name[2];
 static char* ps3_ring_ptr[2];
 static unsigned int ps3_ring_at[2];
 static int ps3_ring_state = 0;   // 0 not made, 1 in use, -1 not available
+
+static void ps3_ring_reset(void)
+{
+    ps3_ring_state = 0;   // the next draw makes a new ring
+    ps3_ring_at[0] = ps3_ring_at[1] = 0;
+    ps3_ring_ptr[0] = ps3_ring_ptr[1] = NULL;
+}
 
 static GPU_bool ps3_ring_make(void)
 {
