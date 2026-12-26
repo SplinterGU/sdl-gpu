@@ -736,7 +736,8 @@ static void updateWindowFramebuffer(GPU_Renderer* renderer, GPU_Target* target)
 #endif
 }
 
-// Copies the frame to the real window framebuffer, leaving the GL state as it was
+// Copies the frame to the real window framebuffer and leaves that one bound: the buffers have to be swapped with it
+// bound (with ours, macOS stops updating the window).  Flip() binds ours back after the swap.
 static void presentWindowFramebuffer(GPU_Target* target)
 {
 #ifdef SDL_GPU_HAS_WINDOW_FBO
@@ -753,7 +754,7 @@ static void presentWindowFramebuffer(GPU_Target* target)
     glBindFramebufferPROC(GL_READ_FRAMEBUFFER, cdata->window_fbo);
     glBindFramebufferPROC(GL_DRAW_FRAMEBUFFER, cdata->window_default_fbo);
     glBlitFramebuffer(0, 0, cdata->window_fbo_w, cdata->window_fbo_h, 0, 0, w, h, GL_COLOR_BUFFER_BIT, GL_NEAREST);
-    bindActiveFramebuffer(target);
+    glBindFramebufferPROC(GL_FRAMEBUFFER, cdata->window_default_fbo);
     if(scissor)
         glEnable(GL_SCISSOR_TEST);
 #else
@@ -6309,6 +6310,7 @@ static void Flip(GPU_Renderer* renderer, GPU_Target* target)
     #else
         SDL_GL_SwapBuffers();
     #endif
+        bindActiveFramebuffer(renderer->current_context_target);
     }
 
     #ifdef SDL_GPU_USE_OPENGL
